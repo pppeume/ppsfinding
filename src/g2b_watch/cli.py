@@ -102,20 +102,48 @@ def _window(days: int) -> tuple[datetime, datetime]:
 INCOMPLETE_FETCH_RATIO = 0.5
 
 DEFAULT_LOOKBACK_DAYS = 2
-# 3일이 아니라 4일인 이유: GitHub 스케줄은 40~110분씩 늦게 발화해 창의 양끝이 흔들린다.
-# 3일이면 경계가 금요일 실행의 시작점에 딱 붙어, 지연 조합에 따라 다시 틈이 생긴다.
+# 3일이 아니라 4일인 이유: GitHub 스케줄은 수십 분에서 열두 시간까지 늦게 발화해
+# 창의 양끝이 흔들린다. 3일이면 경계가 금요일 실행의 시작점에 딱 붙어, 지연 조합에
+# 따라 다시 틈이 생긴다.
 MONDAY_LOOKBACK_DAYS = 4
+
+# 정기 실행의 설계 시각(KST). cron `0 23 * * 0-4` 가 가리키는 바로 그 시각이다.
+SCHEDULE_SLOT_HOUR = 8
+
+
+def schedule_slot(now: datetime | None = None) -> datetime:
+    """이 실행이 원래 맡은 «발화 슬롯»(KST). 지연 크기와 무관하게 정해진다.
+
+    정기 실행은 08:00 KST 슬롯을 맡지만 실제 발화는 한참 뒤일 수 있다(실측 최장
+    739분 = 2026-12-01 의 20:19 KST). 그래서 «지금 몇 시냐»가 아니라 «직전 08:00 KST
+    가 언제냐»로 슬롯을 정한다. 발화가 자정을 넘겨 다음 날로 넘어가도 슬롯은 원래
+    날짜에 그대로 남는다.
+    """
+    now = (now or datetime.now(KST)).astimezone(KST)
+    slot = now.replace(hour=SCHEDULE_SLOT_HOUR, minute=0, second=0, microsecond=0)
+    if slot > now:
+        slot -= timedelta(days=1)
+    return slot
 
 
 def lookback_days(now: datetime | None = None) -> int:
-    """정기 수집이 볼 조회 기간(일). 월요일(KST)만 넓힌다.
+    """정기 수집이 볼 조회 기간(일). 월요일 슬롯만 넓힌다.
 
     겹치는 구간은 Notion 의 공고번호로 중복 제거되므로 재적재되지 않는다.
     늘어난 이틀이 토·일이라 실제 공고량은 평일 2일 창과 비슷하고, 보조 조회
     (전국 공고 일괄 스캔)의 페이지 상한에도 여유가 그대로 남는다.
+
+    **요일은 실행 시각이 아니라 슬롯에서 읽는다.** 실행 시각으로 읽으면, 월요일
+    발화가 자정을 넘겨 화요일 00:40 KST 에 돌 때 «화요일 실행»이 되어 창이 2일로
+    줄고 — 금요일 업무시간 공고가 통째로 빠진다. 4일 창을 둔 이유가 바로 그 구멍을
+    막는 것이었으므로, 지연이 커질수록 그 보호가 사라지는 구조였다. 실측 지연이
+    739분까지 올라온 지금(자정 넘김까지 221분 남았다) 이건 가정이 아니다.
     """
-    now = now or datetime.now(KST)
-    return MONDAY_LOOKBACK_DAYS if now.weekday() == 0 else DEFAULT_LOOKBACK_DAYS
+    return (
+        MONDAY_LOOKBACK_DAYS
+        if schedule_slot(now).weekday() == 0
+        else DEFAULT_LOOKBACK_DAYS
+    )
 
 
 def cmd_lookback_days(args: argparse.Namespace) -> int:

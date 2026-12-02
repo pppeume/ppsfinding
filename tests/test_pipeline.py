@@ -14,6 +14,7 @@ from g2b_watch.cli import (
     DEFAULT_LOOKBACK_DAYS,
     MONDAY_LOOKBACK_DAYS,
     lookback_days,
+    schedule_slot,
 )
 from g2b_watch.config import DateParams, Source, Variant, load_keywords, load_sources
 from g2b_watch.g2b_client import G2BClient, G2BError, normalize_service_key
@@ -474,13 +475,19 @@ def test_successful_fetch_is_not_flagged_as_failed():
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/collect.yml"
 
-# GitHub 스케줄은 정시에 발화하지 않는다. 이 저장소에서 실측된 지연은 **31~454분**이다
-# (cron 23:00 UTC 기준, 가장 늦었던 날은 2026-11-24 의 06:34 UTC). 110분 → 300분 → 420분
-# 으로 올려 왔는데 그때마다 더 늦게 발화하는 날이 나왔으므로, 이 값을 «상한»으로 믿지
-# 말아야 한다. **조회창이 겹치는 데 실제로 필요한 여유는 하루(1,440분)**이고, 그 아래
-# 지연은 창 설계상 전부 흡수된다. 아래 값은 그 여유 안에서 실측 최댓값에 넉넉한 마진을
-# 둔 회귀 검증용 수치일 뿐이다.
-MAX_SCHEDULE_DELAY = timedelta(minutes=600)
+# GitHub 스케줄은 정시에 발화하지 않는다. 이 저장소에서 실측된 지연은 **31~739분**이다
+# (cron 23:00 UTC 기준, 가장 늦었던 날은 2026-12-01 의 11:19 UTC = 20:19 KST). 110분 →
+# 300분 → 420분 → 600분으로 올려 왔고 그때마다 더 늦게 발화하는 날이 나왔으므로, 실측
+# 최댓값을 상한으로 믿지 않는다. 그래서 **흡수 가능한 지연의 이론적 최댓값**을 넣고
+# 검증한다 — 하루에서 1분 빠지는 1,439분이다. 지연이 정확히 24시간이 되면 그 실행은
+# 다음 날 정시 실행과 구별되지 않아(슬롯이 다음 날로 넘어간다) 어떤 창 설계로도 못
+# 덮는다. 그 아래 지연은 전부 흡수된다.
+#
+# 이 값을 600 → 1,440 으로 올리자 테스트가 실제 구멍을 잡아냈다: `lookback_days` 가
+# 조회 기간을 «실행 시각»의 요일로 정하고 있어서, 월요일 발화가 자정을 넘기면 창이
+# 4일 → 2일로 줄고 금요일 업무시간 공고가 빠졌다. 슬롯 기준으로 고쳤다
+# (`schedule_slot`), 그래서 이제 하루 안의 어떤 지연도 흡수된다.
+MAX_SCHEDULE_DELAY = timedelta(minutes=1439)
 
 
 def _cron_firings(weeks: int = 3) -> list[datetime]:
@@ -523,6 +530,27 @@ def test_monday_looks_back_further_than_the_other_weekdays():
     for offset in range(1, 7):
         other = monday + timedelta(days=offset)
         assert lookback_days(other) == DEFAULT_LOOKBACK_DAYS, other.strftime("%a")
+
+
+def test_monday_run_that_slips_past_midnight_still_looks_back_four_days():
+    """월요일 발화가 자정을 넘겨도 조회창은 4일이어야 한다.
+
+    실행 시각의 요일로 창을 정하면 화요일 00:40 KST 에 돈 월요일 실행이 «화요일»로
+    읽혀 창이 2일로 줄고, 금요일 업무시간 공고가 어느 실행에도 잡히지 않는다.
+    실측 지연이 739분까지 올라왔으므로(자정까지 221분 남음) 가정이 아니다.
+    """
+    monday_slot = datetime(2026, 9, 14, 8, 0, tzinfo=KST)
+    assert monday_slot.weekday() == 0
+
+    for delay in (timedelta(0), timedelta(minutes=739), timedelta(hours=16, minutes=40)):
+        fired = monday_slot + delay
+        assert schedule_slot(fired) == monday_slot, fired.strftime("%a %H:%M")
+        assert lookback_days(fired) == MONDAY_LOOKBACK_DAYS, fired.strftime("%a %H:%M")
+
+    # 다음 슬롯(화요일 08:00)에 들어서면 다시 2일이다.
+    next_slot = monday_slot + timedelta(days=1)
+    assert schedule_slot(next_slot) == next_slot
+    assert lookback_days(next_slot) == DEFAULT_LOOKBACK_DAYS
 
 
 def test_scheduled_windows_cover_every_hour_including_friday():
